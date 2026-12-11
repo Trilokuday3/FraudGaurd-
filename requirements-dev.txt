@@ -1,6 +1,6 @@
 -e libs/fraudguard_core
 numpy>=1.26
-pandas>=2.0
+pandas>=3.0,<3.1
 pyarrow>=14.0
 pandera>=0.18
 pydantic-settings>=2.0
