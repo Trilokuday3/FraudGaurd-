@@ -13,6 +13,7 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from mlflow.tracking import MlflowClient
+from sqlalchemy import func
 
 from decision.rules import combine_decision, evaluate_rules
 from ml.data import prepare_model_matrix
@@ -250,26 +251,45 @@ def list_decisions(
         session.close()
 
 
+# Window used for the per-minute buckets when the caller asks for all-time
+# totals. Only the Monitoring page reads buckets, and it always asks for
+# since_minutes=60; building one bucket per minute since launch made the
+# all-time call (sent by every page's layout) grow without bound.
+_DEFAULT_BUCKET_WINDOW_MINUTES = 60
+
+
 @app.get("/decisions/stats", response_model=DecisionsStatsResponse)
 def decisions_stats(since_minutes: int | None = None) -> DecisionsStatsResponse:
     session = SessionLocal()
     try:
-        query = session.query(Decision)
-        if since_minutes is not None:
-            cutoff = datetime.now(UTC) - timedelta(minutes=since_minutes)
-            query = query.filter(Decision.created_at >= cutoff)
-        rows = query.all()
+        now = datetime.now(UTC)
+        cutoff = now - timedelta(minutes=since_minutes) if since_minutes is not None else None
 
-        total = len(rows)
-        approve_count = sum(1 for r in rows if r.decision == "approve")
-        review_count = sum(1 for r in rows if r.decision == "review")
-        block_count = sum(1 for r in rows if r.decision == "block")
-        avg_score = (sum(r.model_score for r in rows) / total) if total else 0.0
+        # Totals are aggregated by the database: no Decision rows (with their
+        # feature_row / shap JSON) are loaded into the API process.
+        totals_query = session.query(
+            Decision.decision, func.count(Decision.id), func.sum(Decision.model_score)
+        )
+        if cutoff is not None:
+            totals_query = totals_query.filter(Decision.created_at >= cutoff)
+        counts: dict[str, int] = {}
+        score_sum = 0.0
+        for decision, count, scores in totals_query.group_by(Decision.decision).all():
+            counts[decision] = count
+            score_sum += float(scores or 0.0)
+        total = sum(counts.values())
+        avg_score = (score_sum / total) if total else 0.0
 
+        # Buckets read only two small columns, and only inside a bounded window.
+        bucket_cutoff = cutoff or (now - timedelta(minutes=_DEFAULT_BUCKET_WINDOW_MINUTES))
         bucket_counts: dict[tuple[str, str], int] = {}
-        for r in rows:
-            minute_key = r.created_at.strftime("%Y-%m-%dT%H:%M")
-            key = (minute_key, r.decision)
+        bucket_rows = (
+            session.query(Decision.created_at, Decision.decision)
+            .filter(Decision.created_at >= bucket_cutoff)
+            .yield_per(1000)
+        )
+        for created_at, decision in bucket_rows:
+            key = (created_at.strftime("%Y-%m-%dT%H:%M"), decision)
             bucket_counts[key] = bucket_counts.get(key, 0) + 1
         buckets = [
             DecisionsStatsBucket(minute=minute, decision=dec, count=count)
@@ -278,9 +298,9 @@ def decisions_stats(since_minutes: int | None = None) -> DecisionsStatsResponse:
 
         return DecisionsStatsResponse(
             total=total,
-            approve_count=approve_count,
-            review_count=review_count,
-            block_count=block_count,
+            approve_count=counts.get("approve", 0),
+            review_count=counts.get("review", 0),
+            block_count=counts.get("block", 0),
             avg_score=avg_score,
             buckets=buckets,
         )
